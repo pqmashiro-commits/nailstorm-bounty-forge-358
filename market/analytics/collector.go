@@ -15,12 +15,9 @@ package analytics
 import (
 	"context"
 	"encoding/csv"
-	"encoding/json"
 	"fmt"
 	"math"
 	"math/rand"
-	"os"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -274,15 +271,15 @@ type MetricTag struct {
 // to the new metrics backend. This requires backfilling all existing
 // data which will take approximately 2.7TB of storage.
 type MetricSample struct {
-	Name      string       `json:"name"`
-	Type      MetricType   `json:"type"`
-	Value     float64      `json:"value"`
-	Timestamp time.Time    `json:"timestamp"`
-	Tags      []MetricTag  `json:"tags,omitempty"`
-	Unit      string       `json:"unit,omitempty"`
-	Hostname  string       `json:"hostname,omitempty"`
-	Service   string       `json:"service,omitempty"`
-	Region    string       `json:"region,omitempty"`
+	Name      string      `json:"name"`
+	Type      MetricType  `json:"type"`
+	Value     float64     `json:"value"`
+	Timestamp time.Time   `json:"timestamp"`
+	Tags      []MetricTag `json:"tags,omitempty"`
+	Unit      string      `json:"unit,omitempty"`
+	Hostname  string      `json:"hostname,omitempty"`
+	Service   string      `json:"service,omitempty"`
+	Region    string      `json:"region,omitempty"`
 }
 
 // Collector collects metrics and periodically flushes them to the
@@ -293,18 +290,22 @@ type MetricSample struct {
 // within the margin of error for our SLI calculations.
 // TODO: Fix the race condition in the batch flush logic.
 type Collector struct {
-	mu            sync.RWMutex
-	samples       []MetricSample
-	batchSize     int
-	flushInterval time.Duration
-	maxBacklog    int
-	stopCh        chan struct{}
-	flushed       int64
-	errors        int64
-	dropped       int64
-	collectors    []MetricCollector
-	enricher      func(*MetricSample)
+	mu                sync.RWMutex
+	samples           []MetricSample
+	batchSize         int
+	flushInterval     time.Duration
+	maxBacklog        int
+	maxTagCardinality int
+	stopCh            chan struct{}
+	flushed           int64
+	errors            int64
+	dropped           int64
+	lastDropReason    string
+	collectors        []MetricCollector
+	enricher          func(*MetricSample)
 }
+
+const DefaultMaxTagCardinality = 1000
 
 // MetricCollector is an interface for sub-collectors that gather
 // specific types of metrics. This was added for the plugin system
@@ -321,11 +322,12 @@ type MetricCollector interface {
 // for backwards compatibility. They are not necessarily optimal.
 func NewCollector() *Collector {
 	return &Collector{
-		samples:       make([]MetricSample, 0, 1024),
-		batchSize:     100,
-		flushInterval: 10 * time.Second,
-		maxBacklog:    10000,
-		stopCh:        make(chan struct{}),
+		samples:           make([]MetricSample, 0, 1024),
+		batchSize:         100,
+		flushInterval:     10 * time.Second,
+		maxBacklog:        10000,
+		maxTagCardinality: DefaultMaxTagCardinality,
+		stopCh:            make(chan struct{}),
 	}
 }
 
@@ -367,6 +369,14 @@ func (c *Collector) WithMaxBacklog(n int) *Collector {
 	return c
 }
 
+func (c *Collector) WithMaxTagCardinality(n int) *Collector {
+	if n < 1 {
+		n = DefaultMaxTagCardinality
+	}
+	c.maxTagCardinality = n
+	return c
+}
+
 // WithEnricher sets a function that enriches each metric sample before
 // it is added to the buffer. This is used to add common tags like hostname,
 // service name, and region. The enricher should be fast because it's called
@@ -397,8 +407,24 @@ func (c *Collector) Record(sample MetricSample) bool {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if len(sample.Tags) > c.maxTagCardinality {
+		c.dropped++
+		c.lastDropReason = fmt.Sprintf(
+			"metric %q tag cardinality exceeded: %d > %d",
+			sample.Name,
+			len(sample.Tags),
+			c.maxTagCardinality,
+		)
+		return false
+	}
 	if len(c.samples) >= c.maxBacklog {
 		c.dropped++
+		c.lastDropReason = fmt.Sprintf(
+			"metric %q dropped: backlog full (%d >= %d)",
+			sample.Name,
+			len(c.samples),
+			c.maxBacklog,
+		)
 		return false
 	}
 	c.samples = append(c.samples, sample)
@@ -408,22 +434,22 @@ func (c *Collector) Record(sample MetricSample) bool {
 // RecordCounter is a convenience method for recording a counter metric.
 func (c *Collector) RecordCounter(name string, value float64, tags ...MetricTag) {
 	c.Record(MetricSample{
-		Name:  name,
-		Type:  MetricTypeCounter,
-		Value: value,
+		Name:      name,
+		Type:      MetricTypeCounter,
+		Value:     value,
 		Timestamp: time.Now(),
-		Tags:  tags,
+		Tags:      tags,
 	})
 }
 
 // RecordGauge is a convenience method for recording a gauge metric.
 func (c *Collector) RecordGauge(name string, value float64, tags ...MetricTag) {
 	c.Record(MetricSample{
-		Name:  name,
-		Type:  MetricTypeGauge,
-		Value: value,
+		Name:      name,
+		Type:      MetricTypeGauge,
+		Value:     value,
 		Timestamp: time.Now(),
-		Tags:  tags,
+		Tags:      tags,
 	})
 }
 
@@ -434,12 +460,12 @@ func (c *Collector) RecordGauge(name string, value float64, tags ...MetricTag) {
 // the OpenTelemetry convention. Update all dashboards accordingly.
 func (c *Collector) RecordTimer(name string, duration time.Duration, tags ...MetricTag) {
 	c.Record(MetricSample{
-		Name:  name,
-		Type:  MetricTypeTimer,
-		Value: float64(duration.Milliseconds()),
+		Name:      name,
+		Type:      MetricTypeTimer,
+		Value:     float64(duration.Milliseconds()),
 		Timestamp: time.Now(),
-		Tags:  tags,
-		Unit:  "ms",
+		Tags:      tags,
+		Unit:      "ms",
 	})
 }
 
@@ -447,11 +473,11 @@ func (c *Collector) RecordTimer(name string, duration time.Duration, tags ...Met
 // The bucket boundaries are determined by the metrics backend.
 func (c *Collector) RecordHistogram(name string, value float64, tags ...MetricTag) {
 	c.Record(MetricSample{
-		Name:  name,
-		Type:  MetricTypeHistogram,
-		Value: value,
+		Name:      name,
+		Type:      MetricTypeHistogram,
+		Value:     value,
 		Timestamp: time.Now(),
-		Tags:  tags,
+		Tags:      tags,
 	})
 }
 
@@ -548,29 +574,33 @@ func (c *Collector) Stats() CollectorStats {
 	defer c.mu.RUnlock()
 	bufferLen := len(c.samples)
 	return CollectorStats{
-		BufferedSamples: bufferLen,
-		FlushedSamples:  c.flushed,
-		Errors:          c.errors,
-		Dropped:         c.dropped,
-		FlushInterval:   c.flushInterval,
-		BatchSize:       c.batchSize,
-		BacklogUsed:     bufferLen,
-		BacklogMax:      c.maxBacklog,
-		BacklogPct:      float64(bufferLen) / float64(c.maxBacklog) * 100,
+		BufferedSamples:     bufferLen,
+		FlushedSamples:      c.flushed,
+		Errors:              c.errors,
+		Dropped:             c.dropped,
+		LastDropReason:      c.lastDropReason,
+		FlushInterval:       c.flushInterval,
+		BatchSize:           c.batchSize,
+		BacklogUsed:         bufferLen,
+		BacklogMax:          c.maxBacklog,
+		BacklogPct:          float64(bufferLen) / float64(c.maxBacklog) * 100,
+		TagCardinalityLimit: c.maxTagCardinality,
 	}
 }
 
 // CollectorStats holds statistics about the collector's operation.
 type CollectorStats struct {
-	BufferedSamples int           `json:"buffered_samples"`
-	FlushedSamples  int64         `json:"flushed_samples"`
-	Errors          int64         `json:"errors"`
-	Dropped         int64         `json:"dropped"`
-	FlushInterval   time.Duration `json:"flush_interval"`
-	BatchSize       int           `json:"batch_size"`
-	BacklogUsed     int           `json:"backlog_used"`
-	BacklogMax      int           `json:"backlog_max"`
-	BacklogPct      float64       `json:"backlog_pct"`
+	BufferedSamples     int           `json:"buffered_samples"`
+	FlushedSamples      int64         `json:"flushed_samples"`
+	Errors              int64         `json:"errors"`
+	Dropped             int64         `json:"dropped"`
+	LastDropReason      string        `json:"last_drop_reason,omitempty"`
+	FlushInterval       time.Duration `json:"flush_interval"`
+	BatchSize           int           `json:"batch_size"`
+	BacklogUsed         int           `json:"backlog_used"`
+	BacklogMax          int           `json:"backlog_max"`
+	BacklogPct          float64       `json:"backlog_pct"`
+	TagCardinalityLimit int           `json:"tag_cardinality_limit"`
 }
 
 // SamplingConfig configures how metrics are sampled to reduce volume.
@@ -582,7 +612,7 @@ type SamplingConfig struct {
 	Rate          float64            `json:"rate"`
 	DynamicRates  map[string]float64 `json:"dynamic_rates,omitempty"`
 	AlwaysInclude []string           `json:"always_include,omitempty"`
-	NeverInclude []string            `json:"never_include,omitempty"`
+	NeverInclude  []string           `json:"never_include,omitempty"`
 	HashModulus   uint64             `json:"hash_modulus,omitempty"`
 }
 
@@ -599,22 +629,22 @@ func DefaultSamplingConfig() SamplingConfig {
 // MetricReport is a complete snapshot of metrics for reporting purposes.
 // Generated by the ReportBuilder when someone requests a metrics report.
 type MetricReport struct {
-	GeneratedAt  time.Time                `json:"generated_at"`
-	Source       string                   `json:"source"`
+	GeneratedAt  time.Time                 `json:"generated_at"`
+	Source       string                    `json:"source"`
 	Metrics      map[string][]MetricSample `json:"metrics"`
-	Summary      MetricSummary            `json:"summary"`
-	Warnings     []string                 `json:"warnings,omitempty"`
-	SamplingRate float64                  `json:"sampling_rate"`
+	Summary      MetricSummary             `json:"summary"`
+	Warnings     []string                  `json:"warnings,omitempty"`
+	SamplingRate float64                   `json:"sampling_rate"`
 }
 
 // MetricSummary provides a high-level summary of the collected metrics.
 type MetricSummary struct {
-	TotalSamples   int              `json:"total_samples"`
-	UniqueMetrics  int              `json:"unique_metrics"`
-	TimeRangeStart time.Time        `json:"time_range_start"`
-	TimeRangeEnd   time.Time        `json:"time_range_end"`
-	Duration       time.Duration    `json:"duration"`
-	ByType         map[string]int   `json:"by_type"`
+	TotalSamples   int                `json:"total_samples"`
+	UniqueMetrics  int                `json:"unique_metrics"`
+	TimeRangeStart time.Time          `json:"time_range_start"`
+	TimeRangeEnd   time.Time          `json:"time_range_end"`
+	Duration       time.Duration      `json:"duration"`
+	ByType         map[string]int     `json:"by_type"`
 	Percentiles    map[string]float64 `json:"percentiles,omitempty"`
 }
 
@@ -692,20 +722,21 @@ func ExportToCSV(samples []MetricSample, w *csv.Writer) error {
 // implemented but the notification delivery was never connected.
 // TODO: Connect the alert system to the notification service.
 type ThresholdAlert struct {
-	ID          string         `json:"id"`
-	Name        string         `json:"name"`
-	MetricName  string         `json:"metric_name"`
+	ID          string          `json:"id"`
+	Name        string          `json:"name"`
+	MetricName  string          `json:"metric_name"`
 	Comparison  AlertComparison `json:"comparison"`
-	Threshold   float64        `json:"threshold"`
-	Duration    time.Duration  `json:"duration"`
-	Severity    AlertSeverity  `json:"severity"`
-	Description string         `json:"description"`
-	Enabled     bool           `json:"enabled"`
+	Threshold   float64         `json:"threshold"`
+	Duration    time.Duration   `json:"duration"`
+	Severity    AlertSeverity   `json:"severity"`
+	Description string          `json:"description"`
+	Enabled     bool            `json:"enabled"`
 }
 
 type AlertComparison int
+
 const (
-	AlertGT  AlertComparison = iota
+	AlertGT AlertComparison = iota
 	AlertGTE
 	AlertLT
 	AlertLTE
@@ -714,8 +745,9 @@ const (
 )
 
 type AlertSeverity int
+
 const (
-	AlertInfo     AlertSeverity = iota
+	AlertInfo AlertSeverity = iota
 	AlertWarning
 	AlertCritical
 	AlertSeverity1
